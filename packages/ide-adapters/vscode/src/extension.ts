@@ -46,7 +46,7 @@ export function buildScopeItems(activeProgrammingLanguage: string | undefined): 
   return items;
 }
 
-let outputChannel: vscode.OutputChannel;
+let outputChannel: vscode.LogOutputChannel;
 let coreBridge: CoreBridge;
 let languageDetector: LanguageDetector;
 let configService: ConfigurationService;
@@ -118,7 +118,9 @@ function checkDotnetInstalled(channel: vscode.OutputChannel, workingDirectory: s
  * @param context - The VS Code extension context used for managing subscriptions and extension paths.
  */
 export function activate(context: vscode.ExtensionContext): void {
-  outputChannel = vscode.window.createOutputChannel(OUTPUT_CHANNEL_NAME);
+  // A log channel stamps every line with the time and the level, and its verbosity follows the native
+  // "Developer: Set Log Level" command. The services keep calling appendLine, logged at the info level.
+  outputChannel = vscode.window.createOutputChannel(OUTPUT_CHANNEL_NAME, { log: true });
   outputChannel.appendLine('Babel TCC extension activated.');
 
   cleanMultilingualCache(outputChannel);

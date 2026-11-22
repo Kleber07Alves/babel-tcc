@@ -208,6 +208,12 @@ export enum ViewColumn {
   Beside = -2,
 }
 
+export enum ProgressLocation {
+  SourceControl = 1,
+  Window = 10,
+  Notification = 15,
+}
+
 // --- Namespace objects ---
 
 const configValues: Record<string, unknown> = {};
@@ -273,6 +279,11 @@ export const window = {
   showWarningMessage: vi.fn(),
   showErrorMessage: vi.fn(),
   showQuickPick: vi.fn(),
+  // Runs the task like VS Code does and returns its promise, so a test can see when the progress closes.
+  withProgress: vi.fn((_options: unknown, task: (progress: { report: () => void }) => Promise<unknown>) =>
+    task({ report: vi.fn() })
+  ),
+  setStatusBarMessage: vi.fn(() => ({ dispose: vi.fn() })),
   onDidChangeActiveTextEditor: vi.fn(() => ({ dispose: vi.fn() })),
   showTextDocument: vi.fn(),
   activeTextEditor: undefined as unknown,

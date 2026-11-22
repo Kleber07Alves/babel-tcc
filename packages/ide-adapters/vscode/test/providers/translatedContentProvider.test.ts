@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { Uri, workspace, window, FileChangeType } from '../__mocks__/vscode';
+import { Uri, workspace, window, FileChangeType, ProgressLocation } from '../__mocks__/vscode';
 import { TranslatedContentProvider, TRANSLATED_SCHEME, READONLY_SCHEME, isTranslatedScheme } from '../../src/providers/translatedContentProvider';
+import { PROGRESS_DELAY_MS } from '../../src/ui/progress';
 
 describe('TranslatedContentProvider', () => {
   let provider: TranslatedContentProvider;
@@ -19,7 +20,7 @@ describe('TranslatedContentProvider', () => {
     getLanguage: ReturnType<typeof vi.fn>;
     getLanguageForProgrammingLanguage: ReturnType<typeof vi.fn>;
   };
-  let outputChannel: { appendLine: ReturnType<typeof vi.fn> };
+  let outputChannel: { appendLine: ReturnType<typeof vi.fn>; show: ReturnType<typeof vi.fn> };
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -39,7 +40,7 @@ describe('TranslatedContentProvider', () => {
       getLanguage: vi.fn().mockReturnValue('pt-br'),
       getLanguageForProgrammingLanguage: vi.fn().mockReturnValue('pt-br'),
     };
-    outputChannel = { appendLine: vi.fn() };
+    outputChannel = { appendLine: vi.fn(), show: vi.fn() };
 
     vi.mocked(workspace.fs.readFile).mockResolvedValue(
       new TextEncoder().encode('public class Foo {}')
@@ -448,6 +449,148 @@ describe('TranslatedContentProvider', () => {
 
       const secondCall = mockCoreBridge.applyTranslatedEdits.mock.calls[1];
       expect(secondCall[1]).toBe('salvo');
+    });
+  });
+
+  // tarefa118: progress only when the engine is slow, and notifications only when they ask something
+  // of the user or report an error.
+  describe('progress and notifications', () => {
+    const TRANSLATION_FAILURE_WARNING: string =
+      'Babel TCC: Translation failed. Showing original code. Check Output panel for details.';
+
+    /** A Core call that only settles when the test says so, to run past the progress delay. */
+    function holdCoreCall(): { pendingCall: Promise<string>; releaseCall: (code: string) => void } {
+      let releaseCall: (code: string) => void = (): void => {};
+      const pendingCall: Promise<string> = new Promise<string>((resolve: (code: string) => void): void => {
+        releaseCall = resolve;
+      });
+      return { pendingCall, releaseCall };
+    }
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it('shows progress while a slow translation runs', async () => {
+      vi.useFakeTimers();
+      const slowTranslation = holdCoreCall();
+      mockCoreBridge.translateToNaturalLanguage.mockReturnValue(slowTranslation.pendingCall);
+
+      const translatedView: Promise<string> = provider.provideContent(Uri.parse(`${TRANSLATED_SCHEME}:/test/file.cs`));
+      await vi.advanceTimersByTimeAsync(PROGRESS_DELAY_MS);
+
+      expect(window.withProgress).toHaveBeenCalledWith(
+        { location: ProgressLocation.Window, title: 'Babel TCC: Translating...' },
+        expect.any(Function)
+      );
+      slowTranslation.releaseCall('publico classe Foo {}');
+      await expect(translatedView).resolves.toBe('publico classe Foo {}');
+    });
+
+    it('shows progress while a slow save reverse-translates', async () => {
+      vi.useFakeTimers();
+      const slowReverse = holdCoreCall();
+      mockCoreBridge.applyTranslatedEdits.mockReturnValue(slowReverse.pendingCall);
+      workspace.textDocuments = [];
+
+      const save: Promise<void> = provider.writeFile(
+        Uri.parse(`${TRANSLATED_SCHEME}:/test/file.cs`), new TextEncoder().encode('publico classe Foo {}')
+      );
+      await vi.advanceTimersByTimeAsync(PROGRESS_DELAY_MS);
+
+      expect(window.withProgress).toHaveBeenCalledWith(
+        { location: ProgressLocation.Window, title: 'Babel TCC: Saving...' },
+        expect.any(Function)
+      );
+      slowReverse.releaseCall('public class Foo {}');
+      await save;
+      expect(workspace.applyEdit).toHaveBeenCalled();
+    });
+
+    // Seen in F5: the Core answered in 4 ms, and the save of the original took 3 s more, waiting for the
+    // save participants of other extensions. The progress has to cover the whole save, not the Core call.
+    it('keeps showing progress while the original file is still being saved', async () => {
+      vi.useFakeTimers();
+      let finishOriginalSave: () => void = (): void => {};
+      const slowlySavedOriginal = {
+        getText: vi.fn((): string => 'public class Foo {}'),
+        lineAt: vi.fn((): { range: { end: { line: number; character: number } } } =>
+          ({ range: { end: { line: 0, character: 19 } } })),
+        lineCount: 1,
+        save: vi.fn((): Promise<boolean> => new Promise<boolean>((resolve: (saved: boolean) => void): void => {
+          finishOriginalSave = (): void => resolve(true);
+        })),
+        uri: Uri.file('/test/file.cs'),
+      };
+      vi.mocked(workspace.openTextDocument).mockResolvedValue(slowlySavedOriginal as any);
+      workspace.textDocuments = [];
+
+      const save: Promise<void> = provider.writeFile(
+        Uri.parse(`${TRANSLATED_SCHEME}:/test/file.cs`), new TextEncoder().encode('publico classe Foo {}')
+      );
+      await vi.advanceTimersByTimeAsync(PROGRESS_DELAY_MS);
+
+      expect(mockCoreBridge.applyTranslatedEdits).toHaveBeenCalled();
+      expect(window.withProgress).toHaveBeenCalledWith(
+        { location: ProgressLocation.Window, title: 'Babel TCC: Saving...' },
+        expect.any(Function)
+      );
+      finishOriginalSave();
+      await save;
+      expect(window.setStatusBarMessage).toHaveBeenCalledWith('Babel TCC: File saved successfully.', 3000);
+    });
+
+    it('confirms a save in the status bar, not in a notification', async () => {
+      workspace.textDocuments = [];
+
+      await provider.writeFile(Uri.parse(`${TRANSLATED_SCHEME}:/test/file.cs`), new TextEncoder().encode('publico classe Foo {}'));
+
+      expect(window.setStatusBarMessage).toHaveBeenCalledWith('Babel TCC: File saved successfully.', 3000);
+      expect(window.showInformationMessage).not.toHaveBeenCalled();
+    });
+
+    it('does not confirm a save that failed', async () => {
+      mockCoreBridge.applyTranslatedEdits.mockRejectedValue(new Error('fail'));
+
+      await provider.writeFile(Uri.parse(`${TRANSLATED_SCHEME}:/test/file.cs`), new TextEncoder().encode('test'));
+
+      expect(window.setStatusBarMessage).not.toHaveBeenCalled();
+      expect(window.showErrorMessage).toHaveBeenCalled();
+    });
+
+    it('warns once about a run of failed translations, and again after one succeeds', async () => {
+      mockCoreBridge.translateToNaturalLanguage.mockRejectedValue(new Error('engine down'));
+      await provider.provideContent(Uri.parse(`${TRANSLATED_SCHEME}:/test/first.cs`));
+      await provider.provideContent(Uri.parse(`${TRANSLATED_SCHEME}:/test/second.cs`));
+      expect(window.showWarningMessage).toHaveBeenCalledTimes(1);
+      // Every failure still reaches the log, warned or not.
+      const loggedFailures: unknown[][] = outputChannel.appendLine.mock.calls.filter(
+        (call: unknown[]): boolean => String(call[0]).includes('translation failed')
+      );
+      expect(loggedFailures).toHaveLength(2);
+
+      mockCoreBridge.translateToNaturalLanguage.mockResolvedValueOnce('publico classe Foo {}');
+      await provider.provideContent(Uri.parse(`${TRANSLATED_SCHEME}:/test/third.cs`));
+      await provider.provideContent(Uri.parse(`${TRANSLATED_SCHEME}:/test/fourth.cs`));
+
+      expect(window.showWarningMessage).toHaveBeenCalledTimes(2);
+    });
+
+    it('offers to open the log from the failure warning', async () => {
+      vi.mocked(window.showWarningMessage).mockResolvedValueOnce('Open Log' as any);
+
+      await provider.reportTranslationFailure();
+
+      expect(window.showWarningMessage).toHaveBeenCalledWith(TRANSLATION_FAILURE_WARNING, 'Open Log');
+      expect(outputChannel.show).toHaveBeenCalledTimes(1);
+    });
+
+    it('leaves the log closed when the failure warning is dismissed', async () => {
+      vi.mocked(window.showWarningMessage).mockResolvedValueOnce(undefined);
+
+      await provider.reportTranslationFailure();
+
+      expect(outputChannel.show).not.toHaveBeenCalled();
     });
   });
 });

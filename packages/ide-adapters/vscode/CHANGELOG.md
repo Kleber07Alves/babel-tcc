@@ -52,6 +52,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   VS Code still shows "Babel TCC: Open Translated View" in the Command Palette while the context menu
   shows just "Open Translated View", where the prefix was only noise. All 7 interface locales were
   updated.
+- **Slow translations now show progress.** When opening or saving a translated view takes longer than
+  300 ms — a file with `tradu` annotations, or the first translation after VS Code opens, while the
+  engine starts — the status bar shows "Translating..." or "Saving..." until it finishes. Fast
+  translations show nothing, so the status bar does not flicker.
+- **Fewer notifications.** Saving the translated view is confirmed in the status bar, instead of a
+  notification on every `Ctrl+S`. A failed translation is reported once, with an "Open Log" button,
+  instead of once for every file you open; it is reported again after a translation succeeds.
+  Turning translation on or off and changing the language still notify you, because a notification
+  is what a screen reader announces.
+- **The Babel TCC log shows the time and level of each line**, and how much it records follows VS
+  Code's "Developer: Set Log Level" command.
 
 ### Fixed
 
