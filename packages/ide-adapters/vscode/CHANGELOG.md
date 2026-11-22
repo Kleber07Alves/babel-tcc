@@ -44,6 +44,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `العربية` — instead of an empty text box that expected you to already know the code was spelled
   `ja-jp-romaji`. The same list is offered for the per-language overrides, and the five Babel TCC
   settings now appear in order of how often they are used rather than alphabetically.
+- **"Select Language" names each language, the way Settings does.** The picker lists
+  `Português (Brasil)`, `日本語 (romaji)`, `العربية`, with the code beside each, instead of bare codes
+  such as `ja-jp-romaji`. Both of its steps carry the title "Select Language", so a screen reader says
+  what the picker is for, and the confirmation names the language you picked.
 - Command titles no longer repeat `Babel TCC: `. The prefix now comes from the command category, so
   VS Code still shows "Babel TCC: Open Translated View" in the Command Palette while the context menu
   shows just "Open Translated View", where the prefix was only noise. All 7 interface locales were
