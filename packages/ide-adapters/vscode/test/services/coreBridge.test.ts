@@ -30,11 +30,15 @@ function createMockProcess() {
     killed: false,
     pid: 1234,
   };
+  // Every handler is kept, like a real ChildProcess: dispose() adds its own 'exit' handler on top of
+  // the one startProcess() registered, and both must run when the process exits.
+  const handlers: Record<string, Function[]> = { exit: [], error: [] };
   proc.on.mockImplementation((event: string, cb: Function) => {
-    if (event === 'exit') (proc as any)._onExit = cb;
-    if (event === 'error') (proc as any)._onError = cb;
+    if (handlers[event]) handlers[event].push(cb);
     return proc;
   });
+  (proc as any)._onExit = (...args: unknown[]) => handlers.exit.forEach((cb: Function) => cb(...args));
+  (proc as any)._onError = (...args: unknown[]) => handlers.error.forEach((cb: Function) => cb(...args));
   return proc;
 }
 
@@ -403,15 +407,95 @@ describe('CoreBridge', () => {
       expect(result.result).toBe('"recovered"');
     });
 
-    it('should reject after MAX_CRASHES (3) and show warning', async () => {
-      // Simulate 3 crash-restart cycles by manually setting crashCount
-      bridge.startProcess();
-      (bridge as any).crashCount = 3;
-      (bridge as any).process = null;
+  });
 
-      await expect(bridge.invokeCore('TooManyCrashes', {}))
-        .rejects.toThrow('crashed too many times');
-      expect(window.showWarningMessage).toHaveBeenCalled();
+  // The limit used to be set by hand in its test (crashCount = 3), which hid the bug: every restart
+  // reset the count, so real crashes never reached it and a broken engine was restarted forever.
+  describe('crash limit', () => {
+    let channel: ReturnType<typeof makeOutputChannel>;
+    let current: ReturnType<typeof createMockProcess>;
+
+    beforeEach(() => {
+      channel = makeOutputChannel();
+      bridge = new CoreBridge(makeContext() as any, channel as any, 5000);
+      vi.mocked(window.showWarningMessage).mockResolvedValue(undefined as any);
+      current = mockProcess;
+      bridge.startProcess();
+    });
+
+    /** Crashes the running process and prepares a fresh one for the next restart. */
+    function crash(): void {
+      (current as any)._onExit(1);
+      current = createMockProcess();
+      vi.mocked(spawn).mockReturnValue(current as any);
+      setupReadlineMock(current);
+    }
+
+    it('should stop restarting after 3 crashes in a row, each one after a real restart', () => {
+      crash();
+      expect(bridge.ensureProcess()).toBe(true);
+      crash();
+      expect(bridge.ensureProcess()).toBe(true);
+      crash();
+
+      expect(bridge.ensureProcess()).toBe(false);
+      expect(spawn).toHaveBeenCalledTimes(3);
+    });
+
+    it('should warn once, with a button to the log, and then refuse quietly', async () => {
+      crash();
+      bridge.ensureProcess();
+      crash();
+      bridge.ensureProcess();
+      crash();
+
+      await expect(bridge.invokeCore('First', {})).rejects.toThrow('crashed too many times');
+      await expect(bridge.invokeCore('Second', {})).rejects.toThrow('crashed too many times');
+
+      expect(window.showWarningMessage).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(window.showWarningMessage).mock.calls[0][1]).toBe('Open Log');
+    });
+
+    it('should open the log when the user picks the button', async () => {
+      vi.mocked(window.showWarningMessage).mockResolvedValue('Open Log' as any);
+
+      bridge.warnEngineUnstable();
+      await Promise.resolve();
+
+      expect(channel.show).toHaveBeenCalledTimes(1);
+    });
+
+    // Found in F5 with the Core binaries missing: `dotnet` prints "could not execute..." as plain text
+    // on stdout and exits. That line is not a response, and must not end the crash streak.
+    it('should keep counting when the process prints something that is not a response before crashing', async () => {
+      crash();
+      for (let attempt: number = 0; attempt < 2; attempt++) {
+        const restartedRl = setupReadlineMock(current);
+        expect(bridge.ensureProcess()).toBe(true);
+        restartedRl.setNextResponse('The command could not be executed because the file was not found.');
+        await expect(bridge.invokeCore('GetKeywordMap', {})).rejects.toThrow('failed to parse response');
+        crash();
+      }
+
+      expect(bridge.ensureProcess()).toBe(false);
+      expect(window.showWarningMessage).toHaveBeenCalledTimes(1);
+    });
+
+    it('should count only crashes in a row: an answer from the engine ends the streak', async () => {
+      crash();
+      bridge.ensureProcess();
+      crash();
+      const restartedRl = setupReadlineMock(current);
+      bridge.ensureProcess();
+      restartedRl.setNextResponse(JSON.stringify({ success: true, result: '"ok"', error: '' }));
+      await bridge.invokeCore('Works', {});
+
+      crash();
+      bridge.ensureProcess();
+      crash();
+
+      expect(bridge.ensureProcess()).toBe(true);
+      expect(window.showWarningMessage).not.toHaveBeenCalled();
     });
   });
 
@@ -477,6 +561,56 @@ describe('CoreBridge', () => {
 
     it('should not throw when no process running', () => {
       expect(() => bridge.dispose()).not.toThrow();
+    });
+  });
+
+  // VS Code closes the output channel when the extension shuts down, and the Core process ends after
+  // that, on its own time. A closed channel throws on appendLine ("Channel has been closed").
+  describe('process events after dispose', () => {
+    let channel: ReturnType<typeof makeOutputChannel>;
+
+    beforeEach(() => {
+      channel = makeOutputChannel();
+      bridge = new CoreBridge(makeContext() as any, channel as any, 5000);
+      bridge.startProcess();
+    });
+
+    function closeChannel(): void {
+      channel.appendLine.mockImplementation(() => {
+        throw new Error('Channel has been closed');
+      });
+    }
+
+    it('should still log the exit of the process while running', () => {
+      (mockProcess as any)._onExit(1);
+      expect(channel.appendLine).toHaveBeenCalledWith('CoreBridge: process exited with code 1');
+    });
+
+    it('should not write to a closed channel when the process exits after dispose', () => {
+      bridge.dispose();
+      closeChannel();
+      expect(() => (mockProcess as any)._onExit(0)).not.toThrow();
+    });
+
+    it('should not write to a closed channel when the process fails after dispose', () => {
+      bridge.dispose();
+      closeChannel();
+      expect(() => (mockProcess as any)._onError(new Error('EPIPE'))).not.toThrow();
+    });
+
+    it('should not write to a closed channel when the process prints to stderr after dispose', () => {
+      bridge.dispose();
+      closeChannel();
+      expect(() => mockProcess.stderr.emit('data', Buffer.from('shutting down'))).not.toThrow();
+    });
+
+    it('should not write to a closed channel when the quit times out after dispose', () => {
+      vi.useFakeTimers();
+      bridge.dispose();
+      closeChannel();
+      expect(() => vi.advanceTimersByTime(3000)).not.toThrow();
+      expect(mockProcess.kill).toHaveBeenCalled();
+      vi.useRealTimers();
     });
   });
 });

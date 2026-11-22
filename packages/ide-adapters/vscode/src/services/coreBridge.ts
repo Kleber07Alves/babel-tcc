@@ -53,6 +53,8 @@ export class CoreBridge {
   private requestQueue: Promise<void> = Promise.resolve();
   private crashCount: number = 0;
   private consecutiveTimeouts: number = 0;
+  /** Whether the user was already told the engine stopped, so the warning is shown only once. */
+  public instabilityReported: boolean = false;
   private disposed: boolean = false;
 
   constructor(
@@ -141,7 +143,7 @@ export class CoreBridge {
     const coreProcess: ChildProcess = spawn(launch.command, launch.args, { cwd: this.workingDirectory });
 
     coreProcess.on('exit', (code: number | null): void => {
-      this.outputChannel.appendLine(`CoreBridge: process exited with code ${code}`);
+      this.logProcessEvent(`CoreBridge: process exited with code ${code}`);
       this.process = null;
       this.responseReader = null;
       this.pendingResolve = null;
@@ -152,7 +154,7 @@ export class CoreBridge {
     });
 
     coreProcess.on('error', (err: Error): void => {
-      this.outputChannel.appendLine(`CoreBridge: process error - ${err.message}`);
+      this.logProcessEvent(`CoreBridge: process error - ${err.message}`);
       this.process = null;
       this.responseReader = null;
       this.pendingResolve = null;
@@ -164,7 +166,7 @@ export class CoreBridge {
 
     if (coreProcess.stderr) {
       coreProcess.stderr.on('data', (data: Buffer): void => {
-        this.outputChannel.appendLine(`CoreBridge stderr: ${data.toString()}`);
+        this.logProcessEvent(`CoreBridge stderr: ${data.toString()}`);
       });
     }
 
@@ -181,22 +183,47 @@ export class CoreBridge {
       }
     });
 
+    // crashCount is not reset here: a restart is not proof that the engine works, and resetting on
+    // every start kept the count at 1 forever, so MAX_CRASHES never stopped a crash loop. It goes
+    // back to zero when the process answers a request.
     this.process = coreProcess;
-    this.crashCount = 0;
     this.consecutiveTimeouts = 0;
   }
 
-  /** Ensures the process is running, restarting if necessary (crash recovery). */
-  private ensureProcess(): void {
-    if (this.process) {
+  /**
+   * Logs an event that comes from the Core process (exit, error, stderr, the quit timeout). These
+   * keep arriving after dispose(): the process ends on its own time, by then VS Code has usually
+   * closed the output channel, and writing to a closed channel throws "Channel has been closed"
+   * inside the event handler, an unhandled error in the extension host log. After dispose() the
+   * event is dropped: the channel it would go to is gone.
+   * @param message - The line to log.
+   */
+  public logProcessEvent(message: string): void {
+    if (this.disposed) {
       return;
+    }
+    this.outputChannel.appendLine(message);
+  }
+
+  /**
+   * Ensures the process is running, restarting it after a crash. After MAX_CRASHES crashes in a row
+   * (with no answer from the engine in between) it stops restarting: the engine is broken, and
+   * restarting it on every request would only loop. The user is told once, with a way to the log;
+   * later requests are refused quietly instead of repeating the warning on each one.
+   * @returns True when there is a process to send the request to.
+   */
+  public ensureProcess(): boolean {
+    if (this.process) {
+      return true;
     }
 
     if (this.crashCount >= MAX_CRASHES) {
-      vscode.window.showWarningMessage(
-        vscode.l10n.t('Babel TCC: The translation engine is unstable. Check the Output panel for details.')
-      );
-      throw new Error('CoreBridge: process crashed too many times, refusing to restart');
+      if (!this.instabilityReported) {
+        this.instabilityReported = true;
+        this.outputChannel.appendLine(`CoreBridge: process crashed ${this.crashCount} times in a row, not restarting`);
+        this.warnEngineUnstable();
+      }
+      return false;
     }
 
     // The first start goes through here too, with no crash behind it; only a real restart is logged
@@ -205,6 +232,22 @@ export class CoreBridge {
       this.outputChannel.appendLine('CoreBridge: restarting process after crash');
     }
     this.startProcess();
+    return true;
+  }
+
+  /** Tells the user the translation engine stopped, with a button that opens the log. */
+  public warnEngineUnstable(): void {
+    const openLogLabel: string = vscode.l10n.t('Open Log');
+    vscode.window
+      .showWarningMessage(
+        vscode.l10n.t('Babel TCC: The translation engine is unstable. Check the Output panel for details.'),
+        openLogLabel
+      )
+      .then((selection: string | undefined): void => {
+        if (selection === openLogLabel) {
+          this.outputChannel.show();
+        }
+      });
   }
 
   /**
@@ -213,10 +256,8 @@ export class CoreBridge {
    */
   private sendRequest(method: string, params: Record<string, unknown>): Promise<CoreResponse> {
     return new Promise<CoreResponse>((resolve, reject): void => {
-      try {
-        this.ensureProcess();
-      } catch (err: unknown) {
-        reject(err);
+      if (!this.ensureProcess()) {
+        reject(new Error('CoreBridge: process crashed too many times, refusing to restart'));
         return;
       }
 
@@ -246,6 +287,10 @@ export class CoreBridge {
 
         try {
           const response: CoreResponse = JSON.parse(line) as CoreResponse;
+          // A protocol response, even an error one, shows the engine is alive: the crash streak ends.
+          // Not any line: a runtime that fails to start prints its error as plain text on stdout
+          // before exiting, and counting that as an answer reset the streak on every crash.
+          this.crashCount = 0;
           if (!response.success) {
             this.outputChannel.appendLine(`CoreBridge error: ${response.error}`);
             reject(new Error(`CoreBridge: ${response.error}`));
@@ -399,7 +444,7 @@ export class CoreBridge {
 
     const killTimeout: NodeJS.Timeout = setTimeout((): void => {
       if (this.process) {
-        this.outputChannel.appendLine('CoreBridge: force killing process (quit timeout)');
+        this.logProcessEvent('CoreBridge: force killing process (quit timeout)');
         this.process.kill();
       }
     }, DISPOSE_TIMEOUT_MS);
