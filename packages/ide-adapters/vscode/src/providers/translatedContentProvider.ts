@@ -4,6 +4,7 @@ import { CoreBridge } from '../services/coreBridge';
 import { LanguageDetector } from '../services/languageDetector';
 import { ConfigurationService } from '../services/configurationService';
 import { normalizeUriPath, isSameUriPath, buildUriKey } from '../services/uriPaths';
+import { withDelayedProgress } from '../ui/progress';
 
 /** The URI scheme used for editable translated document views. */
 export const TRANSLATED_SCHEME = 'babel-tcc-translated';
@@ -24,6 +25,12 @@ export function isTranslatedScheme(scheme: string): boolean {
  * under-suppresses, unlike a consume-once flag.
  */
 const SELF_WRITE_SUPPRESS_MS = 1000;
+
+/**
+ * How long (ms) the "saved" echo stays in the status bar. Saving is the most frequent action of the
+ * extension, so it is confirmed there instead of in a notification (INV-12).
+ */
+const SAVED_MESSAGE_TIMEOUT_MS = 3000;
 
 /** Provides a virtual filesystem for translated documents, supporting read and write operations. */
 export class TranslatedContentProvider implements vscode.FileSystemProvider {
@@ -48,6 +55,11 @@ export class TranslatedContentProvider implements vscode.FileSystemProvider {
    * translated tokens straight into the original (corruption).
    */
   public renderedContent: Map<string, string> = new Map<string, string>();
+  /**
+   * Whether the translation failure warning is already on screen for the current run of failures.
+   * Cleared by the next successful translation, so a new problem is warned about again.
+   */
+  public translationFailureReported: boolean = false;
   public changeEmitter: vscode.EventEmitter<vscode.FileChangeEvent[]> =
     new vscode.EventEmitter<vscode.FileChangeEvent[]>();
   public onDidChangeFile: vscode.Event<vscode.FileChangeEvent[]> = this.changeEmitter.event;
@@ -127,28 +139,10 @@ export class TranslatedContentProvider implements vscode.FileSystemProvider {
     this.outputChannel.appendLine(`TranslatedContentProvider: reverse translating ${originalPath}`);
 
     try {
-      const currentOriginal: string = await this.readOriginalFile(originalPath);
-      // Baseline = the exact content readFile last rendered into this buffer (or what the previous
-      // save left it as), taken from renderedContent — never from the cache, which a language switch
-      // or the file-watcher may have cleared. An empty/mismatched baseline makes the 3-way merge
-      // dump the translated text into the original.
-      const previousTranslated: string = this.renderedContent.get(normalizeUriPath(originalPath)) ?? '';
-
-      const originalCode: string = await this.coreBridge.applyTranslatedEdits(
-        currentOriginal, previousTranslated, translatedContent, fileExtension, sourceLanguage
+      await withDelayedProgress(
+        vscode.l10n.t('Babel TCC: Saving...'),
+        this.writeOriginalFromTranslated(originalPath, translatedContent, fileExtension, sourceLanguage)
       );
-
-      const originalUri: vscode.Uri = vscode.Uri.file(originalPath);
-      this.markSelfWrite(originalPath);
-      const originalDoc: vscode.TextDocument = await vscode.workspace.openTextDocument(originalUri);
-      const fullRange: vscode.Range = new vscode.Range(
-        new vscode.Position(0, 0),
-        originalDoc.lineAt(originalDoc.lineCount - 1).range.end
-      );
-      const writeEdit: vscode.WorkspaceEdit = new vscode.WorkspaceEdit();
-      writeEdit.replace(originalUri, fullRange, originalCode);
-      await vscode.workspace.applyEdit(writeEdit);
-      await originalDoc.save();
 
       // The buffer now holds `translatedContent` in `sourceLanguage`. Record it as the new baseline
       // and as the cache entry for that language; the buffer is left exactly as the user typed it (no
@@ -164,7 +158,7 @@ export class TranslatedContentProvider implements vscode.FileSystemProvider {
       this.renderedContent.set(normalizeUriPath(originalPath), translatedContent);
 
       this.outputChannel.appendLine(`TranslatedContentProvider: saved original code to ${originalPath}`);
-      vscode.window.showInformationMessage(vscode.l10n.t('Babel TCC: File saved successfully.'));
+      vscode.window.setStatusBarMessage(vscode.l10n.t('Babel TCC: File saved successfully.'), SAVED_MESSAGE_TIMEOUT_MS);
     } catch (error: unknown) {
       const message: string = describeError(error);
       this.outputChannel.appendLine(`TranslatedContentProvider: reverse translation failed - ${message}`);
@@ -172,6 +166,45 @@ export class TranslatedContentProvider implements vscode.FileSystemProvider {
         vscode.l10n.t('Babel TCC: Failed to reverse translate. Original file was NOT overwritten.')
       );
     }
+  }
+
+  /**
+   * Reverse-translates the saved view and writes the result over the original file: the whole part of
+   * a save the user waits for. Both steps can be slow: the Core call, and the save of the original,
+   * which waits for the save participants of other extensions (formatters, code actions on save).
+   * @param originalPath - Path of the original file behind the translated view.
+   * @param translatedContent - What the user saved in the translated view.
+   * @param fileExtension - Extension of the original file, which selects the language adapter.
+   * @param sourceLanguage - Natural language the saved view is written in.
+   */
+  public async writeOriginalFromTranslated(
+    originalPath: string,
+    translatedContent: string,
+    fileExtension: string,
+    sourceLanguage: string
+  ): Promise<void> {
+    const currentOriginal: string = await this.readOriginalFile(originalPath);
+    // Baseline = the exact content readFile last rendered into this buffer (or what the previous
+    // save left it as), taken from renderedContent — never from the cache, which a language switch
+    // or the file-watcher may have cleared. An empty/mismatched baseline makes the 3-way merge
+    // dump the translated text into the original.
+    const previousTranslated: string = this.renderedContent.get(normalizeUriPath(originalPath)) ?? '';
+
+    const originalCode: string = await this.coreBridge.applyTranslatedEdits(
+      currentOriginal, previousTranslated, translatedContent, fileExtension, sourceLanguage
+    );
+
+    const originalUri: vscode.Uri = vscode.Uri.file(originalPath);
+    this.markSelfWrite(originalPath);
+    const originalDoc: vscode.TextDocument = await vscode.workspace.openTextDocument(originalUri);
+    const fullRange: vscode.Range = new vscode.Range(
+      new vscode.Position(0, 0),
+      originalDoc.lineAt(originalDoc.lineCount - 1).range.end
+    );
+    const writeEdit: vscode.WorkspaceEdit = new vscode.WorkspaceEdit();
+    writeEdit.replace(originalUri, fullRange, originalCode);
+    await vscode.workspace.applyEdit(writeEdit);
+    await originalDoc.save();
   }
 
   public readDirectory(): [string, vscode.FileType][] {
@@ -229,17 +262,38 @@ export class TranslatedContentProvider implements vscode.FileSystemProvider {
     targetLanguage: string
   ): Promise<string> {
     try {
-      const result: string = await this.coreBridge.translateToNaturalLanguage(
-        sourceCode, fileExtension, targetLanguage
+      const translatedCode: string = await withDelayedProgress(
+        vscode.l10n.t('Babel TCC: Translating...'),
+        this.coreBridge.translateToNaturalLanguage(sourceCode, fileExtension, targetLanguage)
       );
-      return result;
+      this.translationFailureReported = false;
+      return translatedCode;
     } catch (error: unknown) {
       const message: string = describeError(error);
       this.outputChannel.appendLine(`TranslatedContentProvider: translation failed - ${message}`);
-      vscode.window.showWarningMessage(
-        vscode.l10n.t('Babel TCC: Translation failed. Showing original code. Check Output panel for details.')
-      );
+      // Not awaited: the original code is shown right away, whatever the user does with the warning.
+      this.reportTranslationFailure();
       return sourceCode;
+    }
+  }
+
+  /**
+   * Warns that a translation failed, once per run of failures. With the engine down, every file the
+   * user opens fails the same way: one warning says so, and the log keeps each failure.
+   */
+  public async reportTranslationFailure(): Promise<void> {
+    if (this.translationFailureReported) {
+      return;
+    }
+    this.translationFailureReported = true;
+
+    const openLogLabel: string = vscode.l10n.t('Open Log');
+    const selection: string | undefined = await vscode.window.showWarningMessage(
+      vscode.l10n.t('Babel TCC: Translation failed. Showing original code. Check Output panel for details.'),
+      openLogLabel
+    );
+    if (selection === openLogLabel) {
+      this.outputChannel.show();
     }
   }
 

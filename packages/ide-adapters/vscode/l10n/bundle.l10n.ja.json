@@ -43,5 +43,7 @@
   "Input, conditions and loops, in the style of introductory logic classes.": "入力、条件分岐、繰り返しを、プログラミング論理入門の授業のスタイルで。",
   "Functions, types and a choose-case menu.": "関数、型、escolha-caso によるメニュー。",
   "Babel TCC: Could not open the example: {0}": "Babel TCC: サンプルを開けませんでした: {0}",
-  "Open Log": "ログを開く"
+  "Open Log": "ログを開く",
+  "Babel TCC: Translating...": "Babel TCC: 翻訳中...",
+  "Babel TCC: Saving...": "Babel TCC: 保存中..."
 }

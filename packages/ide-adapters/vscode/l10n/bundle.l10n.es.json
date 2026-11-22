@@ -43,5 +43,7 @@
   "Input, conditions and loops, in the style of introductory logic classes.": "Lectura, condiciones y bucles, al estilo de las clases de lógica de programación.",
   "Functions, types and a choose-case menu.": "Funciones, tipos y un menú con escolha-caso.",
   "Babel TCC: Could not open the example: {0}": "Babel TCC: No se pudo abrir el ejemplo: {0}",
-  "Open Log": "Abrir registro"
+  "Open Log": "Abrir registro",
+  "Babel TCC: Translating...": "Babel TCC: Traduciendo...",
+  "Babel TCC: Saving...": "Babel TCC: Guardando..."
 }

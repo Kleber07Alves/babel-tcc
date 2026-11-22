@@ -105,6 +105,12 @@ describe('extension', () => {
       expect(__getContextKeys()).toEqual({});
     });
 
+    // A log channel stamps each line with the time and the level (tarefa118).
+    it('should create the output channel as a log channel', () => {
+      activate(makeContext() as any);
+      expect(window.createOutputChannel).toHaveBeenCalledWith('Babel TCC', { log: true });
+    });
+
     it('should create file watcher covering all supported extensions', () => {
       const context = makeContext();
       activate(context as any);
