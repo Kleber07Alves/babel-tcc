@@ -3,6 +3,7 @@
   "Babel TCC: Translation disabled.": "Babel TCC: 翻訳を無効にしました。",
   "Apply language change to...": "言語の変更を適用する対象...",
   "Select target language for translation": "翻訳の対象言語を選択",
+  "Babel TCC: Select Language": "Babel TCC: 言語を選択",
   "Babel TCC: Language for {0} set to {1}.": "Babel TCC: {0} の言語を {1} に設定しました。",
   "Remove overrides and apply": "上書きを削除して適用",
   "Keep overrides": "上書きを保持",

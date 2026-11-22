@@ -3,6 +3,7 @@
   "Babel TCC: Translation disabled.": "Babel TCC: Tradução desativada.",
   "Apply language change to...": "Aplicar mudança de idioma a...",
   "Select target language for translation": "Selecione o idioma de destino para a tradução",
+  "Babel TCC: Select Language": "Babel TCC: Selecionar Idioma",
   "Babel TCC: Language for {0} set to {1}.": "Babel TCC: Idioma de {0} definido como {1}.",
   "Remove overrides and apply": "Remover overrides e aplicar",
   "Keep overrides": "Manter overrides",

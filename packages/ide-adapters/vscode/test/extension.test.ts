@@ -17,6 +17,7 @@ import { CoreBridge } from '../src/services/coreBridge';
 import { KeywordMapService } from '../src/providers/keywordMap';
 import { activate, deactivate, buildScopeItems } from '../src/extension';
 import { SUPPORTED_LANGUAGES, buildFileWatcherPattern } from '../src/config/languages';
+import manifestJson from '../package.json';
 
 const DOTNET_DOWNLOAD_URL: string = 'https://dotnet.microsoft.com/download/dotnet/8.0';
 const NET8_RUNTIME_LISTING: string = [
@@ -33,11 +34,19 @@ function answerRuntimeProbe(probeError: Error | null, runtimeListing: string): v
   }) as any);
 }
 
-function makeContext(): { extensionPath: string; subscriptions: { dispose(): void }[] } {
+function makeContext(): { extensionPath: string; subscriptions: { dispose(): void }[]; extension: { packageJSON: unknown } } {
   return {
     extensionPath: '/ext',
     subscriptions: [] as { dispose(): void }[],
+    // The real manifest, as VS Code hands it to the extension: the language picker names the
+    // languages from it.
+    extension: { packageJSON: manifestJson },
   };
+}
+
+/** Answers the language step of "Select Language" by picking the item of the given code. */
+function pickLanguageByCode(languageCode: string): (languageItems: any) => Promise<any> {
+  return async (languageItems: any) => languageItems.find((languageItem: any) => languageItem.code === languageCode);
 }
 
 describe('extension', () => {
@@ -257,13 +266,12 @@ describe('extension', () => {
         update: updateMock,
       } as any);
       workspace.textDocuments = [];
-      // No Core process in unit tests: the command falls back to the configured language list.
-      vi.spyOn(CoreBridge.prototype, 'getSupportedLanguages').mockRejectedValue(new Error('core unavailable'));
+      vi.spyOn(CoreBridge.prototype, 'getSupportedLanguages').mockResolvedValue(['pt-br', 'es-es']);
       window.activeTextEditor = { document: { uri: Uri.file('/project/Program.cs') } } as any;
       vi.mocked(window.showQuickPick)
         .mockImplementationOnce(async (items: any) =>
           items.find((scopeItem: any) => scopeItem.scope === 'language' && scopeItem.language === 'CSharp'))
-        .mockImplementationOnce(async () => 'es-es' as any);
+        .mockImplementationOnce(pickLanguageByCode('es-es'));
 
       activate(context as any);
       const selectCall = vi.mocked(commands.registerCommand).mock.calls.find(c => c[0] === 'babel-tcc.selectLanguage');
@@ -275,7 +283,7 @@ describe('extension', () => {
         .map((scopeItem: any) => scopeItem.language);
       expect(activeLabels).toEqual(['CSharp']);
       expect(updateMock).toHaveBeenCalledWith('languageOverrides', { CSharp: 'es-es' }, expect.anything());
-      expect(window.showInformationMessage).toHaveBeenCalledWith('Babel TCC: Language for CSharp set to es-es.');
+      expect(window.showInformationMessage).toHaveBeenCalledWith('Babel TCC: Language for CSharp set to Español.');
       window.activeTextEditor = undefined;
     });
 
@@ -287,12 +295,11 @@ describe('extension', () => {
         update: updateMock,
       } as any);
       workspace.textDocuments = [];
-      // No Core process in unit tests: the command falls back to the configured language list.
-      vi.spyOn(CoreBridge.prototype, 'getSupportedLanguages').mockRejectedValue(new Error('core unavailable'));
+      vi.spyOn(CoreBridge.prototype, 'getSupportedLanguages').mockResolvedValue(['pt-br', 'es-es']);
       window.activeTextEditor = undefined;
       vi.mocked(window.showQuickPick)
         .mockImplementationOnce(async (items: any) => items.find((scopeItem: any) => scopeItem.scope === 'global'))
-        .mockImplementationOnce(async () => 'es-es' as any);
+        .mockImplementationOnce(pickLanguageByCode('es-es'));
 
       activate(context as any);
       const selectCall = vi.mocked(commands.registerCommand).mock.calls.find(c => c[0] === 'babel-tcc.selectLanguage');
@@ -301,7 +308,44 @@ describe('extension', () => {
       const offeredScopes = vi.mocked(window.showQuickPick).mock.calls[0][0] as any[];
       expect(offeredScopes.some((scopeItem: any) => String(scopeItem.label).includes('(active)'))).toBe(false);
       expect(updateMock).toHaveBeenCalledWith('language', 'es-es', expect.anything());
-      expect(window.showInformationMessage).toHaveBeenCalledWith('Babel TCC: Language set to es-es.');
+      expect(window.showInformationMessage).toHaveBeenCalledWith('Babel TCC: Language set to Español.');
+    });
+
+    // tarefa119: a screen reader announces the picker's title, and a student recognizes a language by
+    // its name, not by its code (WCAG 3.3.2 and 3.2.4).
+    it('selectLanguage should title both steps and name the languages as Settings does', async () => {
+      vi.spyOn(CoreBridge.prototype, 'getSupportedLanguages').mockResolvedValue(['pt-br', 'ja-jp-romaji']);
+      window.activeTextEditor = undefined;
+      vi.mocked(window.showQuickPick)
+        .mockImplementationOnce(async (items: any) => items.find((scopeItem: any) => scopeItem.scope === 'global'))
+        .mockImplementationOnce(async () => undefined);
+
+      activate(makeContext() as any);
+      const selectCall = vi.mocked(commands.registerCommand).mock.calls.find(c => c[0] === 'babel-tcc.selectLanguage');
+      await selectCall![1]();
+
+      const [scopeStep, languageStep] = vi.mocked(window.showQuickPick).mock.calls;
+      expect((scopeStep[1] as any).title).toBe('Babel TCC: Select Language');
+      expect((languageStep[1] as any).title).toBe('Babel TCC: Select Language');
+      expect(languageStep[0]).toEqual([
+        { label: 'Português (Brasil)', description: 'pt-br', code: 'pt-br' },
+        { label: '日本語 (romaji)', description: 'ja-jp-romaji', code: 'ja-jp-romaji' },
+      ]);
+    });
+
+    it('selectLanguage should still offer the configured language, by name, when the Core is unavailable', async () => {
+      vi.spyOn(CoreBridge.prototype, 'getSupportedLanguages').mockRejectedValue(new Error('core unavailable'));
+      window.activeTextEditor = undefined;
+      vi.mocked(window.showQuickPick)
+        .mockImplementationOnce(async (items: any) => items.find((scopeItem: any) => scopeItem.scope === 'global'))
+        .mockImplementationOnce(async () => undefined);
+
+      activate(makeContext() as any);
+      const selectCall = vi.mocked(commands.registerCommand).mock.calls.find(c => c[0] === 'babel-tcc.selectLanguage');
+      await selectCall![1]();
+
+      const languageStep = vi.mocked(window.showQuickPick).mock.calls[1];
+      expect(languageStep[0]).toEqual([{ label: 'Português (Brasil)', description: 'pt-br', code: 'pt-br' }]);
     });
 
     it('showOriginal command should warn when no active editor', async () => {

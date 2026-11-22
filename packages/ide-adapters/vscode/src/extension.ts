@@ -10,6 +10,7 @@ import { CompletionProvider } from './providers/completionProvider';
 import { HoverProvider } from './providers/hoverProvider';
 import { KeywordMapService } from './providers/keywordMap';
 import { StatusBar } from './ui/statusBar';
+import { buildLanguageItems, readLanguageNames, ExtensionManifest, LanguageQuickPickItem } from './ui/languagePicker';
 import { AutoTranslateManager } from './providers/autoTranslateManager';
 import { SemanticKeywordProvider, SEMANTIC_TOKENS_LEGEND } from './providers/semanticKeywordProvider';
 import { buildFileWatcherPattern, SUPPORTED_LANGUAGES } from './config/languages';
@@ -237,20 +238,29 @@ export function activate(context: vscode.ExtensionContext): void {
       }
 
       const scopeItems: ScopeItem[] = buildScopeItems(activeProgrammingLanguage);
+      // Both steps carry the command's name as their title, so a screen reader announces what the
+      // picker is for, not only the step's instruction (WCAG 3.3.2).
+      const selectLanguageTitle: string = vscode.l10n.t('Babel TCC: Select Language');
 
       const scopeChoice: ScopeItem | undefined = await vscode.window.showQuickPick(scopeItems, {
+        title: selectLanguageTitle,
         placeHolder: vscode.l10n.t('Apply language change to...')
       });
       if (!scopeChoice) {
         return;
       }
 
-      const selected: string | undefined = await vscode.window.showQuickPick(languages, {
+      const languageItems: LanguageQuickPickItem[] = buildLanguageItems(
+        languages, readLanguageNames(context.extension.packageJSON as ExtensionManifest)
+      );
+      const selectedItem: LanguageQuickPickItem | undefined = await vscode.window.showQuickPick(languageItems, {
+        title: selectLanguageTitle,
         placeHolder: vscode.l10n.t('Select target language for translation')
       });
-      if (!selected) {
+      if (!selectedItem) {
         return;
       }
+      const selected: string = selectedItem.code;
 
       // Handle unsaved edits BEFORE changing the language, while the current language is still in
       // effect, so a save reverse-translates the content correctly. Aborts the change on cancel.
@@ -267,7 +277,7 @@ export function activate(context: vscode.ExtensionContext): void {
       if (scopeChoice.scope === 'language' && scopeChoice.language) {
         await configService.setLanguageOverride(scopeChoice.language, selected);
         outputChannel.appendLine(`Language for ${scopeChoice.language} set to: ${selected}`);
-        vscode.window.showInformationMessage(vscode.l10n.t('Babel TCC: Language for {0} set to {1}.', scopeChoice.language, selected));
+        vscode.window.showInformationMessage(vscode.l10n.t('Babel TCC: Language for {0} set to {1}.', scopeChoice.language, selectedItem.label));
       } else {
         const overrides: Record<string, string> = configService.getLanguageOverrides();
         const activeOverrides: string[] = Object.entries(overrides)
@@ -297,7 +307,7 @@ export function activate(context: vscode.ExtensionContext): void {
 
         await configService.setLanguage(selected);
         outputChannel.appendLine(`Language set to: ${selected}`);
-        vscode.window.showInformationMessage(vscode.l10n.t('Babel TCC: Language set to {0}.', selected));
+        vscode.window.showInformationMessage(vscode.l10n.t('Babel TCC: Language set to {0}.', selectedItem.label));
       }
     }
   );
